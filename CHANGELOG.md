@@ -2,6 +2,10 @@
 
 Notable changes to OpenGlassUI are documented here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- Add photo attachments for paired devices. A photo button in the glasses composer shrinks a picture in the browser, uploads it to the gateway (`POST /api/attachments`, JPEG, PNG or WebP up to 5 MB, type checked from the file bytes) and sends it with a new chat or a follow-up. Any agent receives the stored file path in its prompt, so it works with Codex, Claude Code, Kiro, OpenCode and generic ACP agents that can read files. Photos are stored in the project under `.openglass/attachments/` (git-ignored), kept for 24 hours and limited to 4 per message and 50 stored files.
+
 ## [0.1.4] - 2026-11-15
 
 - Queue multiple messages sent to the same Claude Desktop chat in order. When Claude is busy, the Desktop helper uses Claude's native queued-message action where available.
