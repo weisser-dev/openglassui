@@ -4,6 +4,7 @@ import { sendToDesktop, supportsDesktopSession } from './desktop-sessions.js';
 
 const desktopSends = new Set();
 const claudeDesktopQueues = new Map();
+import { decodeImage, saveAttachment, withAttachments, MAX_IMAGE_BYTES, MAX_PER_PROMPT } from './attachments.js';
 function enqueueClaudeDesktopSend(key, send) {
   let queue = claudeDesktopQueues.get(key);
   if (!queue) {
@@ -110,7 +111,7 @@ function exposed(task) { const { process, ...data } = task; return data; }
 let saveQueue = Promise.resolve();
 function save() { changed(); const snapshot = JSON.stringify([...tasks.values()].map(exposed)); saveQueue = saveQueue.then(async () => { const temp = `${storePath}.tmp`; await writeFile(temp, snapshot, { mode:0o600 }); await rename(temp, storePath); }).catch(e => console.error('Speichern fehlgeschlagen:', e.message)); }
 function assertCurrentAccess(req){if(!local(req) && !authorized(req)){const error=new Error('Zugriff widerrufen.');error.status=401;throw error;}}
-async function body(req) { let raw = ''; for await (const chunk of req) { raw += chunk; if (raw.length > 16384) throw new Error('Eingabe zu lang'); } if(new URL(req.url,'http://localhost').pathname!=='/api/pair')assertCurrentAccess(req);return JSON.parse(raw || '{}'); }
+async function body(req, limit = 16384) { let raw = ''; for await (const chunk of req) { raw += chunk; if (raw.length > limit) throw new Error('Eingabe zu lang'); } if(new URL(req.url,'http://localhost').pathname!=='/api/pair')assertCurrentAccess(req);return JSON.parse(raw || '{}'); }
 function local(req) { return req.socket.localPort===port && [`127.0.0.1:${port}`, `localhost:${port}`].includes(req.headers.host) && !req.headers['x-forwarded-for'] && !req.headers['cf-connecting-ip'] && !req.headers.forwarded; }
 function localOrigin(req) { return req.headers.origin === `http://127.0.0.1:${port}` || req.headers.origin === `http://localhost:${port}`; }
 function deviceForToken(token) {if(typeof token!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(token))return null;const hash=hashToken(token);return [...devices.values()].find(device=>device.tokenHash===hash) || null;}
@@ -145,8 +146,8 @@ const wordSegmenter=typeof Intl.Segmenter==='function'?new Intl.Segmenter(undefi
 function countSentWords(text){return wordSegmenter?[...wordSegmenter.segment(text)].filter(part=>part.isWordLike).length:(text.match(/\S+/gu)||[]).length;}
 function compactTaskTitle(prompt){const text=String(prompt).replace(/\s+/gu,' ').trim();if([...text].length<=72)return text;const short=[...text].slice(0,69).join('');const boundary=short.lastIndexOf(' ');return (boundary>=35?short.slice(0,boundary):short).trimEnd()+'…';}
 function publicTaskInput(input) { return typeof input.prompt === 'string' && input.prompt.trim() && input.prompt.length <= 8000; }
-function run(agent, prompt, oldTask, project = projectById(oldTask?.projectId), model, fromPairedDevice=false) {
-  const workspace = project.path;
+function run(agent, prompt, oldTask, project = projectById(oldTask?.projectId), model, fromPairedDevice=false, attachmentFiles=[]) {
+  const workspace = project.path;const agentPrompt=withAttachments(prompt.trim(),attachmentFiles);
   const args = oldTask && !['kiro','opencode'].includes(agent.id) && !isGenericAcp(agent) ? agent.resumeArgs?.map(a => a === '{sessionId}' ? oldTask.sessionId : a) : agent.args;
   if ((!Array.isArray(args) || !args.every(a => typeof a === 'string') || agent.input !== 'stdin' || typeof agent.command !== 'string')) throw new Error('Dieser Agent unterstützt die Aktion nicht oder ist ungültig konfiguriert.');
   const task = oldTask || { id:randomUUID(), agentId:agent.id, agentName:agent.name, prompt:prompt.trim(), title:compactTaskTitle(prompt), status:'running', output:'', createdAt:new Date().toISOString(), sessionId:null, projectId:project.id, projectName:project.name };
@@ -154,21 +155,21 @@ function run(agent, prompt, oldTask, project = projectById(oldTask?.projectId), 
   startConversationTurn(task,prompt.trim());task.status = 'running'; task.lastMessageAt=new Date().toISOString(); task.trackedMessages=(task.trackedMessages || 0)+1; if (oldTask) task.output += `\n\n> ${prompt.trim()}\n`;
   tasks.set(task.id, task); save();
   if (['kiro','opencode'].includes(agent.id) || isGenericAcp(agent)) {
-    const launch=isGenericAcp(agent)?options=>createAcpClient(agent).run(options):runKiro;const handle=launch({command:agent.command,args:agent.acpArgs || (isGenericAcp(agent)?agent.args:agent.id==='opencode'?['acp']:['acp','--agent-engine','v3']),agentName:agent.name,workspace,prompt,model,sessionId:oldTask?.sessionId,
+    const launch=isGenericAcp(agent)?options=>createAcpClient(agent).run(options):runKiro;const handle=launch({command:agent.command,args:agent.acpArgs || (isGenericAcp(agent)?agent.args:agent.id==='opencode'?['acp']:['acp','--agent-engine','v3']),agentName:agent.name,workspace,prompt:agentPrompt,model,sessionId:oldTask?.sessionId,
       onModels(option){task.models=option.models;if(typeof option.current==='string')task.model=option.current;save();},onSession(id){task.sessionId=id;save();},onText(text){if(text)task.lastMessageAt=new Date().toISOString();appendAssistantText(task,text);task.output=(task.output+text).slice(-100000);changed();},onEvent(event){updateTaskEvent(task,event);},onUsage(usage){task.usage={...(task.usage || {}),provider:'kiro',[usage.kind==='context_usage'?'context':'turn']:usage};save();},
       onDecision(decision){return queueDecision(task,decision);},
       onDone(error){if(error){appendTranscriptText(task,error.message);task.output+=`\n${error.message}`;if(task.status!=='stopped')task.status='failed';}else if(task.status!=='stopped')task.status='completed';delete task.process;cancelDecisions(task);countCompletion();save();if(task.status==='completed'||task.status==='failed')notifyPush(task.status);}});
     task.process=handle;return task;
   }
   if (agent.id === 'codex') {
-    const handle=runCodex({prompt,workspace,sessionId:oldTask?.sessionId,command:agent.command,model,
+    const handle=runCodex({prompt:agentPrompt,workspace,sessionId:oldTask?.sessionId,command:agent.command,model,
       onSession(id,actualModel){task.sessionId=id;if(actualModel)task.model=actualModel;save();},onTurn(){task.canSteer=true;save();},onModel(actualModel){task.model=actualModel;save();},onText(text){if(text)task.lastMessageAt=new Date().toISOString();appendAssistantText(task,text);task.output=(task.output+text).slice(-100000);changed();},onEvent(event){updateTaskEvent(task,event);},onUsage(usage){task.usage=usage;save();},
       onDecision(decision){return queueDecision(task,decision);},
       onDone(error){if(error){appendTranscriptText(task,error.message);task.output+=`\n${error.message}`;if(task.status!=='stopped')task.status='failed';}else if(task.status!=='stopped')task.status='completed';delete task.process;delete task.canSteer;cancelDecisions(task);countCompletion();save();if(task.status==='completed'||task.status==='failed')notifyPush(task.status);}});
     task.process=handle;return task;
   }
   if (agent.id === 'claude') {
-    const handle = runClaude({prompt, workspace, sessionId:oldTask?.sessionId,model,
+    const handle = runClaude({prompt:agentPrompt, workspace, sessionId:oldTask?.sessionId,model,
       onModels(models){task.models=Array.isArray(models)?models.filter(item=>typeof item.value==='string').map(item=>({id:item.value,name:item.displayName||item.value})):[];save();},onMessage(message) { if(message.session_id) task.sessionId=message.session_id; if(message.type==='system'&&message.subtype==='init'&&message.model)task.model=message.model; if(message.type==='assistant') { const text=(message.message?.content||[]).filter(x=>x.type==='text').map(x=>x.text).join('\n'); if(text){task.lastMessageAt=new Date().toISOString();appendAssistantText(task,text+'\n');task.output=(task.output+text+'\n').slice(-100000);} } if(message.type==='result') { if(message.usage || message.total_cost_usd!==undefined) task.usage={provider:'claude',usage:message.usage,costUsd:message.total_cost_usd}; if(message.is_error) task.status='failed'; } changed(); },
       onDecision(decision,signal) { return queueDecision(task,decision,signal); },
       onDone(error) { if(error) {appendTranscriptText(task,error.message);task.output+=`\n${error.message}`; if(task.status!=='stopped')task.status='failed';} else if(task.status!=='failed'&&task.status!=='stopped')task.status='completed'; delete task.process; cancelDecisions(task); countCompletion(); save(); if(task.status==='completed'||task.status==='failed')notifyPush(task.status); }
@@ -181,8 +182,22 @@ function run(agent, prompt, oldTask, project = projectById(oldTask?.projectId), 
   child.stderr.on('data', append); child.stdin.on('error', () => {});
   child.on('error', err => { append(`\n${err.message}`); task.status = 'failed'; save(); });
   child.on('close', code => { if (task.status !== 'stopped' && task.status !== 'failed') task.status = code === 0 ? 'completed' : 'failed'; delete task.process; countCompletion(); save(); if(task.status==='completed'||task.status==='failed')notifyPush(task.status); });
-  child.stdin.end(prompt.trim() + '\n');
+  child.stdin.end(agentPrompt + '\n');
   return task;
+}
+const attachments = new Map();
+function takeAttachments(input, project) {
+  if (input.attachments === undefined) return { files: [] };
+  const ids = input.attachments;
+  if (!Array.isArray(ids) || ids.length > MAX_PER_PROMPT || new Set(ids).size !== ids.length) return { error: 'Invalid attachment list.' };
+  const files = [];
+  for (const id of ids) {
+    const item = typeof id === 'string' ? attachments.get(id) : null;
+    if (!item || item.projectId !== project.id) return { error: 'Attachment not found or expired. Take the photo again.' };
+    files.push(item.file);
+  }
+  for (const id of ids) attachments.delete(id);
+  return { files };
 }
 const handler = async (req, res) => {
   try {
@@ -288,10 +303,17 @@ const handler = async (req, res) => {
         const task={id:randomUUID(),agentId:input.agent,agentName:cfg.name,prompt:'Importierte Sitzung',...(typeof input.title==='string'&&input.title.trim()?{title:input.title.trim().slice(0,200)}:{}),status:'completed',output:formatSession(data,input.agent),createdAt:new Date().toISOString(),sessionId:input.id,projectId:project.id,projectName:project.name};
         tasks.set(task.id,task);save();return json(res,201,exposed(task));
       }
+      if (url.pathname === '/api/attachments') {
+        const input=await body(req,Math.ceil(MAX_IMAGE_BYTES*4/3)+1024);let project;try{project=projectById(input.projectId || 'default');}catch{return json(res,400,{error:'Project not found.'});}
+        const image=decodeImage(input.data);if(image.error)return json(res,400,{error:image.error});
+        const saved=await saveAttachment(project.path,image.buffer,image.ext);if(saved.error)return json(res,429,{error:saved.error});
+        attachments.set(saved.id,{file:saved.file,projectId:project.id,createdAt:Date.now()});for(const [key,value] of attachments)if(Date.now()-value.createdAt>3600000)attachments.delete(key);
+        return json(res,201,{id:saved.id});
+      }
       if (url.pathname === '/api/tasks') {
         const input=await body(req), agent=agents.find(a=>a.id===input.agentId);
         if (!agent || !publicTaskInput(input)) return json(res,400,{error:'Bitte Agent und gültige Aufgabe auswählen.'});
-        if(input.model!==undefined&&(!['codex','claude'].includes(agent.id)||typeof input.model!=='string'||!/^[-a-zA-Z0-9_.:]{1,120}$/.test(input.model)))return json(res,400,{error:'Invalid or unsupported model.'});const project=projectById(input.projectId || 'default'); return json(res,201,exposed(run(agent,input.prompt,null,project,input.model,!isLocal)));
+        if(input.model!==undefined&&(!['codex','claude'].includes(agent.id)||typeof input.model!=='string'||!/^[-a-zA-Z0-9_.:]{1,120}$/.test(input.model)))return json(res,400,{error:'Invalid or unsupported model.'});const project=projectById(input.projectId || 'default');const attached=takeAttachments(input,project);if(attached.error)return json(res,400,{error:attached.error});return json(res,201,exposed(run(agent,input.prompt,null,project,input.model,!isLocal,attached.files)));
       }
       const suggestionsMatch=url.pathname.match(/^\/api\/tasks\/([a-f0-9-]+)\/suggestions$/);
       if(suggestionsMatch){await body(req);const task=tasks.get(suggestionsMatch[1]);if(!task)return json(res,404,{error:'Task not found.'});if(task.status==='running')return json(res,409,{error:'The agent is still working. Try again after the current run finishes.'});const rows=Array.isArray(task.messages)?task.messages:task.snapshotMessages;try{const suggestions=await generateReplySuggestions(rows,{workspace:projectById(task.projectId||'default').path,...await suggestionSettings.read(),activity:task.prompt==='Importierte Sitzung'?'unknown':task.status,events:task.prompt==='Importierte Sitzung'?[]:task.events});assertCurrentAccess(req);if(requestDevice(req)){task.pairedSuggestionCount=(task.pairedSuggestionCount||0)+suggestions.length;task.pairedSuggestedWords=(task.pairedSuggestedWords||0)+suggestions.reduce((n,text)=>n+(text.trim().match(/\S+/gu)||[]).length,0);save();}return json(res,200,{suggestions});}catch(error){if(error.message==='Wait for an agent response before generating suggestions.')return json(res,409,{error:error.message});return json(res,503,{error:'Could not generate suggestions. Check Claude authentication and conversation history.'});}}
@@ -353,7 +375,7 @@ const handler = async (req, res) => {
         if (desktopSends.has(task.agentId+':'+task.sessionId)) return json(res,409,{error:'A message is being sent to this Desktop chat.'});
         if (task.process) return json(res,409,{error:'Der vorherige Agent wird noch beendet. Bitte gleich erneut versuchen.'});
         if (task.status === 'running' || !task.sessionId || !(agent?.resumeArgs || ['kiro','opencode'].includes(agent?.id) || isGenericAcp(agent)) || !publicTaskInput(input)) return json(res,400,{error:'Diese Sitzung kann nicht fortgesetzt werden.'});
-        if(input.model!==undefined){const validId=typeof input.model==='string'&&input.model.length>0&&input.model.length<=200;const knownAcp=(['kiro','opencode'].includes(agent.id)||isGenericAcp(agent))&&task.models?.some(item=>item.id===input.model);if(!validId||(!['codex','claude'].includes(agent.id)&&!knownAcp))return json(res,400,{error:'Invalid or unsupported model.'});}return json(res,200,exposed(run(agent,input.prompt,task,undefined,input.model,!isLocal)));
+        if(input.model!==undefined){const validId=typeof input.model==='string'&&input.model.length>0&&input.model.length<=200;const knownAcp=(['kiro','opencode'].includes(agent.id)||isGenericAcp(agent))&&task.models?.some(item=>item.id===input.model);if(!validId||(!['codex','claude'].includes(agent.id)&&!knownAcp))return json(res,400,{error:'Invalid or unsupported model.'});}const attachedFollowUp=takeAttachments(input,projectById(task.projectId));if(attachedFollowUp.error)return json(res,400,{error:attachedFollowUp.error});return json(res,200,exposed(run(agent,input.prompt,task,undefined,input.model,!isLocal,attachedFollowUp.files)));
       }
       return json(res,404,{error:'Nicht gefunden.'});
     }
